@@ -1,0 +1,247 @@
+# -*- coding: utf-8 -*-
+"""
+Streamlit Scheduler Test  (v1)
+------------------------------
+A Streamlit app that hosts its own background scheduler and sends an email
+every day at a set time via your desktop Outlook (pywin32) or SMTP.
+
+HOW IT WORKS
+  * Streamlit only runs code when the page is used, so the scheduler lives in a
+    background thread created ONCE per server process (st.cache_resource).
+  * The thread keeps running after you close the browser tab.
+  * It stops when the Streamlit process stops (PC off / console closed / logoff).
+
+Requirements:  pip install streamlit pywin32
+"""
+from __future__ import annotations
+
+import json
+import os
+import smtplib
+import threading
+import time
+import traceback
+from datetime import datetime, date, timedelta
+from email.message import EmailMessage
+
+import streamlit as st
+
+APP_DIR = os.path.dirname(os.path.abspath(__file__))
+CONFIG_FILE = os.path.join(APP_DIR, "scheduler_config.json")
+LOG_FILE = os.path.join(APP_DIR, "scheduler_log.txt")
+
+DEFAULT_CONFIG = {
+    "enabled": False,
+    "run_time": "07:00",                      # HH:MM, 24h, this PC's local time
+    "recipients": "",                         # semicolon-separated
+    "method": "outlook",                      # "outlook" or "smtp"
+    "grace_minutes": 120,                     # still run if app starts up to X mins late
+    "last_run_date": "",
+}
+
+
+# ----------------------------------------------------------------------------
+# Config + log helpers
+# ----------------------------------------------------------------------------
+_cfg_lock = threading.Lock()
+
+
+def load_config() -> dict:
+    cfg = dict(DEFAULT_CONFIG)
+    if os.path.exists(CONFIG_FILE):
+        try:
+            with open(CONFIG_FILE, encoding="utf-8") as f:
+                cfg.update(json.load(f))
+        except Exception:
+            pass
+    return cfg
+
+
+def save_config(cfg: dict) -> None:
+    with _cfg_lock:
+        with open(CONFIG_FILE, "w", encoding="utf-8") as f:
+            json.dump(cfg, f, indent=1)
+
+
+def log(msg: str) -> None:
+    line = f"{datetime.now():%d/%m/%Y %H:%M:%S}  {msg}"
+    with open(LOG_FILE, "a", encoding="utf-8") as f:
+        f.write(line + "\n")
+
+
+def read_log(n: int = 30) -> list[str]:
+    if not os.path.exists(LOG_FILE):
+        return []
+    with open(LOG_FILE, encoding="utf-8") as f:
+        return f.read().splitlines()[-n:][::-1]
+
+
+# ----------------------------------------------------------------------------
+# THE JOB  -> replace the body of build_email() with your real Python
+# ----------------------------------------------------------------------------
+def build_email(is_test: bool = False) -> tuple[str, str]:
+    """Return (subject, html_body). Put your real logic here
+    (e.g. the WC digest fetch + build_email_html(events))."""
+    now = datetime.now()
+    prefix = "TEST - " if is_test else ""
+    subject = f"{prefix}Streamlit scheduled email - {now:%d/%m/%Y %H:%M}"
+    html = f"""
+    <div style="font-family:Segoe UI,Arial,sans-serif;font-size:14px;">
+      <h3>{'Test email' if is_test else 'Scheduled email'}</h3>
+      <p>This was sent by the Streamlit scheduler at <b>{now:%d/%m/%Y %H:%M:%S}</b>.</p>
+      <p>If you can read this, the scheduler and email method are working.</p>
+    </div>"""
+    return subject, html
+
+
+# ----------------------------------------------------------------------------
+# Senders
+# ----------------------------------------------------------------------------
+def send_via_outlook(to: str, subject: str, html: str) -> str:
+    import pythoncom                      # needed because we run in a thread
+    import win32com.client as win32
+    pythoncom.CoInitialize()
+    try:
+        outlook = win32.Dispatch("Outlook.Application")
+        mail = outlook.CreateItem(0)
+        mail.To = to
+        mail.Subject = subject
+        mail.HTMLBody = html
+        try:
+            mail.Send()
+            return "sent via Outlook"
+        except Exception:
+            mail.Display(False)
+            return "Outlook blocked .Send() - opened as a draft instead (NOT sent)"
+    finally:
+        pythoncom.CoUninitialize()
+
+
+def send_via_smtp(to: str, subject: str, html: str) -> str:
+    """Needs env vars: MAIL_HOST, MAIL_PORT, MAIL_USER, MAIL_PASS, MAIL_FROM"""
+    msg = EmailMessage()
+    msg["Subject"], msg["From"] = subject, os.environ["MAIL_FROM"]
+    msg["To"] = to.replace(";", ",")
+    msg.set_content("Please view this email in an HTML-capable client.")
+    msg.add_alternative(html, subtype="html")
+    with smtplib.SMTP(os.environ["MAIL_HOST"], int(os.environ.get("MAIL_PORT", 587))) as s:
+        s.starttls()
+        s.login(os.environ["MAIL_USER"], os.environ["MAIL_PASS"])
+        s.send_message(msg)
+    return "sent via SMTP"
+
+
+def send_email(cfg: dict, is_test: bool = False) -> str:
+    to = cfg["recipients"].strip()
+    if not to:
+        raise ValueError("No recipients set")
+    subject, html = build_email(is_test=is_test)
+    if cfg["method"] == "smtp":
+        return send_via_smtp(to, subject, html)
+    return send_via_outlook(to, subject, html)
+
+
+# ----------------------------------------------------------------------------
+# Background scheduler (one per server process)
+# ----------------------------------------------------------------------------
+class DailyScheduler:
+    def __init__(self):
+        self._stop = threading.Event()
+        self.thread = threading.Thread(target=self._loop, name="daily-scheduler", daemon=True)
+        self.thread.start()
+        self.started_at = datetime.now()
+
+    @staticmethod
+    def next_run(cfg: dict) -> datetime:
+        hh, mm = map(int, cfg["run_time"].split(":"))
+        today_run = datetime.combine(date.today(), datetime.min.time()).replace(hour=hh, minute=mm)
+        if cfg.get("last_run_date") == date.today().isoformat() or datetime.now() > today_run + timedelta(
+                minutes=int(cfg["grace_minutes"])):
+            return today_run + timedelta(days=1)
+        return today_run
+
+    def _loop(self):
+        log("Scheduler thread started")
+        while not self._stop.is_set():
+            try:
+                cfg = load_config()
+                if cfg["enabled"]:
+                    hh, mm = map(int, cfg["run_time"].split(":"))
+                    now = datetime.now()
+                    due = datetime.combine(date.today(), datetime.min.time()).replace(hour=hh, minute=mm)
+                    in_window = due <= now <= due + timedelta(minutes=int(cfg["grace_minutes"]))
+                    if in_window and cfg.get("last_run_date") != date.today().isoformat():
+                        # mark first so a slow/failed send can't fire twice
+                        cfg["last_run_date"] = date.today().isoformat()
+                        save_config(cfg)
+                        try:
+                            result = send_email(cfg)
+                            log(f"SCHEDULED RUN OK - {result} -> {cfg['recipients']}")
+                        except Exception as e:
+                            log(f"SCHEDULED RUN FAILED - {e}")
+                            log(traceback.format_exc().strip().splitlines()[-1])
+            except Exception as e:
+                log(f"Scheduler loop error: {e}")
+            self._stop.wait(20)   # check every 20 seconds
+
+
+@st.cache_resource
+def get_scheduler() -> DailyScheduler:
+    return DailyScheduler()
+
+
+# ----------------------------------------------------------------------------
+# UI
+# ----------------------------------------------------------------------------
+st.set_page_config(page_title="Scheduler Test", page_icon="⏰", layout="centered")
+st.title("⏰ Streamlit Scheduler Test")
+
+sched = get_scheduler()
+cfg = load_config()
+
+alive = sched.thread.is_alive()
+c1, c2, c3 = st.columns(3)
+c1.metric("Scheduler thread", "Running" if alive else "STOPPED")
+c2.metric("Process started", f"{sched.started_at:%d/%m %H:%M}")
+c3.metric("Next run", f"{DailyScheduler.next_run(cfg):%d/%m %H:%M}" if cfg["enabled"] else "Disabled")
+
+st.subheader("Settings")
+with st.form("settings"):
+    enabled = st.toggle("Enable daily email", value=cfg["enabled"])
+    run_time = st.time_input("Send time (this PC's local time)",
+                             value=datetime.strptime(cfg["run_time"], "%H:%M").time())
+    recipients = st.text_input("Recipients (separate with ;)", value=cfg["recipients"])
+    method = st.radio("Send method", ["outlook", "smtp"], index=0 if cfg["method"] == "outlook" else 1,
+                      horizontal=True,
+                      help="Outlook = your desktop Outlook via pywin32. SMTP = needs MAIL_* env vars.")
+    grace = st.number_input("Grace window (minutes) - still send if the app starts late",
+                            min_value=0, max_value=720, value=int(cfg["grace_minutes"]), step=15)
+    if st.form_submit_button("💾 Save settings", type="primary"):
+        cfg.update(enabled=enabled, run_time=run_time.strftime("%H:%M"),
+                   recipients=recipients.strip(), method=method, grace_minutes=int(grace))
+        save_config(cfg)
+        log(f"Settings saved: enabled={enabled}, time={cfg['run_time']}, method={method}")
+        st.success("Saved")
+        st.rerun()
+
+st.subheader("Test")
+b1, b2 = st.columns(2)
+if b1.button("📧 Send test email now", use_container_width=True):
+    try:
+        with st.spinner("Sending..."):
+            result = send_email(cfg, is_test=True)
+        log(f"TEST EMAIL - {result} -> {cfg['recipients']}")
+        (st.warning if "NOT sent" in result else st.success)(result)
+    except Exception as e:
+        log(f"TEST EMAIL FAILED - {e}")
+        st.error(f"Failed: {e}")
+if b2.button("🔄 Reset 'already ran today'", use_container_width=True,
+             help="Lets the scheduler send again today (for testing the schedule)."):
+    cfg["last_run_date"] = ""
+    save_config(cfg)
+    st.info("Cleared - scheduler can fire again if inside the window.")
+
+st.subheader("Log")
+st.code("\n".join(read_log()) or "No log entries yet", language=None)
+st.caption("Tip: for a quick schedule test, set the time 2 minutes from now, enable, save, "
+           "and leave this running. Closing the browser tab is fine - closing the console window is not.")
